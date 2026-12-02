@@ -1,0 +1,182 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ github.ref_name }}
+
+jobs:
+  prepare:
+    name: Validate tag and create draft release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release_id: ${{ steps.release.outputs.release_id }}
+    steps:
+      - name: Validate tag format
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Release tag must be vMAJOR.MINOR.PATCH (for example, v0.1.0)."
+            exit 1
+          fi
+          echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Create or reuse draft release
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release_json="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" 2>/dev/null || true)"
+          if [[ -z "$release_json" ]]; then
+            gh release create "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --title "CSV Viewer ${RELEASE_TAG#v}" \
+              --generate-notes \
+              --draft
+            release_json="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}")"
+          fi
+          if [[ "$(jq -r '.draft' <<< "$release_json")" != "true" ]]; then
+            echo "::error::Release ${RELEASE_TAG} is already published. Use a new tag instead."
+            exit 1
+          fi
+          echo "release_id=$(jq -r '.id' <<< "$release_json")" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build Apple silicon app
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - name: Stamp version from tag
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" Resources/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION}" Resources/Info.plist
+
+      - name: Build app bundle
+        run: ./scripts/build-app.sh release
+
+      - name: Verify arm64-only build and signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="build/CSV Viewer.app"
+          archs="$(lipo -archs "$app/Contents/MacOS/CSVViewer")"
+          if [[ "$archs" != "arm64" ]]; then
+            echo "::error::Expected an arm64-only binary, got: ${archs}"
+            exit 1
+          fi
+          codesign --verify --strict --deep "$app"
+          echo "Verified arm64-only binary with a valid code signature."
+
+      - name: Package ZIP and DMG
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="build/CSV Viewer.app"
+          base="CSV-Viewer-${VERSION}-macos-arm64"
+          mkdir -p dist
+
+          ditto -c -k --sequesterRsrc --keepParent "$app" "dist/${base}.zip"
+
+          staging="$RUNNER_TEMP/dmg"
+          rm -rf "$staging"
+          mkdir -p "$staging"
+          ditto "$app" "$staging/CSV Viewer.app"
+          ln -s /Applications "$staging/Applications"
+          hdiutil create \
+            -volname "CSV Viewer" \
+            -srcfolder "$staging" \
+            -ov -format UDZO \
+            "dist/${base}.dmg"
+
+          (cd dist && shasum -a 256 *.dmg *.zip > SHA256SUMS.txt)
+          ls -lh dist
+
+      - name: Upload assets to draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: gh release upload "$RELEASE_TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+
+  publish:
+    name: Publish release
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Verify assets and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t assets < <(
+            gh api --paginate \
+              "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100" \
+              --jq '.[].name'
+          )
+          for expected in \
+            "CSV-Viewer-${VERSION}-macos-arm64.dmg" \
+            "CSV-Viewer-${VERSION}-macos-arm64.zip" \
+            "SHA256SUMS.txt"; do
+            if ! printf '%s\n' "${assets[@]}" | grep -qx "$expected"; then
+              echo "::error::Draft release is missing ${expected}."
+              exit 1
+            fi
+          done
+
+          notes="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --jq '.body')"
+          {
+            printf '%s\n\n' "$notes"
+            printf '%s\n' '---'
+            printf '%s\n\n' '### Install'
+            printf '%s\n' "1. Download \`CSV-Viewer-${VERSION}-macos-arm64.dmg\`."
+            printf '%s\n' '2. Open the disk image and drag **CSV Viewer** into **Applications**.'
+            printf '%s\n' '3. On first launch, right-click the app and choose **Open** (the build is ad-hoc signed, not notarized).'
+            printf '\n%s\n' 'Apple silicon (arm64) only. Requires macOS 14 or later.'
+          } > "$RUNNER_TEMP/release-body.md"
+
+          jq -n --rawfile body "$RUNNER_TEMP/release-body.md" '{body: $body, draft: false}' |
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --input -
+
+          {
+            echo "### CSV Viewer ${RELEASE_TAG} published"
+            echo "Apple silicon build uploaded and the draft release was published."
+          } >> "$GITHUB_STEP_SUMMARY"
