@@ -44,21 +44,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          release_json="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" 2>/dev/null || true)"
-          if [[ -z "$release_json" ]]; then
+          if release_json="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json databaseId,isDraft 2>/dev/null)"; then
+            if [[ "$(jq -r '.isDraft' <<< "$release_json")" != "true" ]]; then
+              echo "::error::Release ${RELEASE_TAG} is already published. Use a new tag instead."
+              exit 1
+            fi
+          else
             gh release create "$RELEASE_TAG" \
               --repo "$GITHUB_REPOSITORY" \
               --verify-tag \
               --title "CSV Viewer ${RELEASE_TAG#v}" \
               --generate-notes \
               --draft
-            release_json="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}")"
+            release_json="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json databaseId,isDraft)"
           fi
-          if [[ "$(jq -r '.draft' <<< "$release_json")" != "true" ]]; then
-            echo "::error::Release ${RELEASE_TAG} is already published. Use a new tag instead."
-            exit 1
-          fi
-          echo "release_id=$(jq -r '.id' <<< "$release_json")" >> "$GITHUB_OUTPUT"
+          echo "release_id=$(jq -r '.databaseId' <<< "$release_json")" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build Apple silicon app
